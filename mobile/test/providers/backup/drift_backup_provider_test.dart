@@ -105,5 +105,31 @@ void main() {
 
       onSuccess('asset-1', 'remote-1');
     });
+
+    test('startForegroundBackupIfNeeded skips when there is no hashed remainder', () async {
+      mockCounts(total: 10, remainder: 1, processing: 1);
+      when(
+        () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+      ).thenAnswer((_) async {});
+
+      await notifier.startForegroundBackupIfNeeded('user-1');
+
+      verifyNever(
+        () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+      );
+    });
+
+    test('startForegroundBackupIfNeeded starts when hashed leftovers exist', () async {
+      mockCounts(total: 10, remainder: 1, processing: 0);
+      when(
+        () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+      ).thenAnswer((_) async {});
+
+      await notifier.startForegroundBackupIfNeeded('user-1');
+
+      verify(
+        () => foregroundUploadService.uploadCandidates(any(), any(), callbacks: any(named: 'callbacks')),
+      ).called(1);
+    });
   });
 }

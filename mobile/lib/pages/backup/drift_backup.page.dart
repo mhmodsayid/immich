@@ -58,8 +58,21 @@ class _DriftBackupPageState extends ConsumerState<DriftBackupPage> {
       syncSuccess = await syncManager.syncRemote();
       backupNotifier.updateSyncing(false);
 
-      if (mounted) {
-        await backupNotifier.getBackupStatus(currentUser.id);
+      if (!mounted) {
+        return;
+      }
+
+      await syncManager.hashAssets();
+
+      if (!mounted) {
+        return;
+      }
+      await backupNotifier.getBackupStatus(currentUser.id);
+
+      // Backup already being ON does not start an upload; the toggle does.
+      // Auto-start leftovers so users do not have to disable and re-enable.
+      if (mounted && ref.read(appConfigProvider).backup.enabled && syncSuccess == true) {
+        await backupNotifier.startForegroundBackupIfNeeded(currentUser.id);
       }
     });
   }

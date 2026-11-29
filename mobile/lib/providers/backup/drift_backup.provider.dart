@@ -51,6 +51,13 @@ abstract class DriftBackupState with _$DriftBackupState {
   }) = _DriftBackupState;
 
   int get errorCount => uploadItems.values.where((item) => item.isFailed == true).length;
+
+  /// Hashed local assets that are not on the server yet. [remainderCount]
+  /// also includes assets still waiting to be hashed.
+  int get hashedRemainderCount {
+    final ready = remainderCount - processingCount;
+    return ready < 0 ? 0 : ready;
+  }
 }
 
 final driftBackupProvider = StateNotifierProvider<DriftBackupNotifier, DriftBackupState>((ref) {
@@ -126,6 +133,22 @@ class DriftBackupNotifier extends StateNotifier<DriftBackupState> {
     state = state.copyWith(isSyncing: isSyncing);
   }
 
+  bool get isForegroundBackupRunning => _cancelToken != null && !_cancelToken!.isCompleted;
+
+  /// Starts a run when hashed leftovers exist and no run is already in flight.
+  /// Backup that finished with empty candidates (hash not visible yet) leaves
+  /// remainder > 0; calling this again after hashing picks those up.
+  Future<void> startForegroundBackupIfNeeded(String userId) async {
+    await getBackupStatus(userId);
+    if (!mounted || isForegroundBackupRunning) {
+      return;
+    }
+    if (state.hashedRemainderCount <= 0) {
+      return;
+    }
+    await startForegroundBackup(userId);
+  }
+
   Future<void> startForegroundBackup(String userId) async {
     // Cancel any existing backup before starting a new one
     if (_cancelToken != null) {
@@ -142,16 +165,22 @@ class DriftBackupNotifier extends StateNotifier<DriftBackupState> {
     // otherwise a resume counts duplicate successes against the old baseline (#26215).
     await getBackupStatus(userId);
 
-    return _foregroundUploadService.uploadCandidates(
-      userId,
-      cancelToken,
-      callbacks: UploadCallbacks(
-        onProgress: _handleForegroundBackupProgress,
-        onSuccess: _handleForegroundBackupSuccess,
-        onError: _handleForegroundBackupError,
-        onICloudProgress: _handleICloudProgress,
-      ),
-    );
+    try {
+      await _foregroundUploadService.uploadCandidates(
+        userId,
+        cancelToken,
+        callbacks: UploadCallbacks(
+          onProgress: _handleForegroundBackupProgress,
+          onSuccess: _handleForegroundBackupSuccess,
+          onError: _handleForegroundBackupError,
+          onICloudProgress: _handleICloudProgress,
+        ),
+      );
+    } finally {
+      if (identical(_cancelToken, cancelToken)) {
+        _cancelToken = null;
+      }
+    }
   }
 
   void stopForegroundBackup({required String reason}) {

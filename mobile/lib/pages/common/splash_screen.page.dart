@@ -331,22 +331,14 @@ class SplashScreenPageState extends ConsumerState<SplashScreenPage> {
 
                   await viewIntentHandler.flushDeferredViewIntent();
 
+                  await backgroundManager.hashAssets();
                   if (syncSuccess) {
-                    await Future.wait([
-                      backgroundManager.hashAssets().then((_) {
-                        unawaited(_resumeBackup(backupProvider));
-                      }),
-                      _resumeBackup(backupProvider),
-                      // TODO: Bring back when the soft freeze issue is addressed
-                      // backgroundManager.syncCloudIds(),
-                    ]);
-                  } else {
-                    await backgroundManager.hashAssets();
+                    await _resumeBackup(backupProvider);
+                    // TODO: Bring back when the soft freeze issue is addressed
+                    // await backgroundManager.syncCloudIds();
                   }
 
-                  if (SettingsRepository.instance.appConfig.backup.syncAlbums) {
-                    await backgroundManager.syncLinkedAlbum();
-                  }
+                  await backgroundManager.syncLinkedAlbum();
                 } catch (e) {
                   log.severe('Failed establishing connection to the server: $e');
                 }

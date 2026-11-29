@@ -7,6 +7,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/asset/asset_metadata.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart' hide AssetVisibility;
 import 'package:immich_mobile/domain/models/store.model.dart';
+import 'package:immich_mobile/domain/services/sync_linked_album.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/network_capability_extensions.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
@@ -43,6 +44,7 @@ final foregroundUploadServiceProvider = Provider((ref) {
     ref.watch(driftProvider).backupRepository,
     ref.watch(connectivityApiProvider),
     ref.watch(assetMediaRepositoryProvider),
+    syncLinkedAlbumService: ref.watch(syncLinkedAlbumServiceProvider),
   );
 });
 
@@ -57,14 +59,16 @@ class ForegroundUploadService {
     this._storageRepository,
     this._backupRepository,
     this._connectivityApi,
-    this._assetMediaRepository,
-  );
+    this._assetMediaRepository, {
+    SyncLinkedAlbumService? syncLinkedAlbumService,
+  }) : _syncLinkedAlbumService = syncLinkedAlbumService;
 
   final UploadRepository _uploadRepository;
   final StorageRepository _storageRepository;
   final BackupRepository _backupRepository;
   final ConnectivityApi _connectivityApi;
   final AssetMediaRepository _assetMediaRepository;
+  final SyncLinkedAlbumService? _syncLinkedAlbumService;
   final Logger _logger = Logger('ForegroundUploadService');
 
   bool shouldAbortUpload = false;
@@ -84,7 +88,14 @@ class ForegroundUploadService {
     UploadCallbacks callbacks = const UploadCallbacks(),
     bool useSequentialUpload = false,
   }) async {
-    final candidates = await _backupRepository.getCandidates(userId);
+    await _syncLinkedAlbumService?.ensureBackupAlbumsLinked(userId);
+
+    var candidates = await _backupRepository.getCandidates(userId);
+    if (candidates.isEmpty) {
+      // Hashing runs in another isolate; checksums can land just after this read.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      candidates = await _backupRepository.getCandidates(userId);
+    }
     if (candidates.isEmpty) {
       return;
     }
@@ -378,6 +389,7 @@ class ForegroundUploadService {
       );
 
       if (result.isSuccess && result.remoteAssetId != null) {
+        await _syncLinkedAlbumService?.addUploadedAssetToLinkedAlbums(asset.id, result.remoteAssetId!);
         callbacks.onSuccess?.call(asset.localId!, result.remoteAssetId!);
       } else if (result.isCancelled) {
         shouldAbortUpload = true;
