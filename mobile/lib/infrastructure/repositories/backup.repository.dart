@@ -42,7 +42,7 @@ class BackupRepository extends DatabaseAccessor<Drift> with $BackupRepositoryMix
         COUNT(*) FILTER (WHERE rae.id IS NULL) AS remainder_count
         FROM local_asset_entity lae
         LEFT JOIN main.remote_asset_entity rae
-            ON lae.checksum = rae.checksum AND rae.owner_id = ?1
+            ON lae.checksum = rae.checksum AND rae.owner_id = ?1 AND rae.deleted_at IS NULL
         WHERE EXISTS (
             SELECT 1
             FROM local_album_asset_entity laa
@@ -99,7 +99,9 @@ class BackupRepository extends DatabaseAccessor<Drift> with $BackupRepositoryMix
               _db.remoteAssetEntity.selectOnly()
                 ..addColumns([_db.remoteAssetEntity.checksum])
                 ..where(
-                  _db.remoteAssetEntity.checksum.equalsExp(lae.checksum) & _db.remoteAssetEntity.ownerId.equals(userId),
+                  _db.remoteAssetEntity.checksum.equalsExp(lae.checksum) &
+                      _db.remoteAssetEntity.ownerId.equals(userId) &
+                      _db.remoteAssetEntity.deletedAt.isNull(),
                 ),
             ) &
             lae.id.isNotInQuery(_getExcludedSubquery()),

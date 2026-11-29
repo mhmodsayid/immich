@@ -55,6 +55,17 @@ void main() {
       expect(result.processing, 0);
     });
 
+    test('trashed remote asset is counted as remainder so backup can restore the file', () async {
+      final album = await ctx.newLocalAlbum(backupSelection: BackupSelection.selected);
+      final remote = await ctx.newRemoteAsset(ownerId: userId, deletedAt: DateTime(2026, 1, 1));
+      final local = await ctx.newLocalAsset(checksum: remote.checksum);
+      await ctx.newLocalAlbumAsset(albumId: album.id, assetId: local.id);
+
+      final result = await sut.getAllCounts(userId);
+      expect(result.total, 1);
+      expect(result.remainder, 1);
+    });
+
     test('backed up asset reduces remainder', () async {
       final album = await ctx.newLocalAlbum(backupSelection: BackupSelection.selected);
       final remote = await ctx.newRemoteAsset(ownerId: userId);
@@ -172,6 +183,17 @@ void main() {
 
       final result = await sut.getCandidates(userId);
       expect(result, isEmpty);
+    });
+
+    test('includes asset whose only remote match is trashed', () async {
+      final album = await ctx.newLocalAlbum(backupSelection: BackupSelection.selected);
+      final remote = await ctx.newRemoteAsset(ownerId: userId, deletedAt: DateTime(2026, 1, 1));
+      final local = await ctx.newLocalAsset(checksum: remote.checksum);
+      await ctx.newLocalAlbumAsset(albumId: album.id, assetId: local.id);
+
+      final result = await sut.getCandidates(userId);
+      expect(result.length, 1);
+      expect(result.first.id, local.id);
     });
 
     test('includes asset backed up for a different user', () async {
