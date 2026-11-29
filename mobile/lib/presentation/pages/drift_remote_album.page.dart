@@ -5,13 +5,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/album/album.model.dart';
+import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
+import 'package:immich_mobile/presentation/pages/drift_asset_selection_timeline.page.dart';
+import 'package:immich_mobile/presentation/widgets/album/empty_album_actions.widget.dart';
+import 'package:immich_mobile/presentation/widgets/album/local_album_picker_sheet.widget.dart';
 import 'package:immich_mobile/presentation/widgets/album/pending_uploads_banner.widget.dart';
 import 'package:immich_mobile/presentation/widgets/bottom_sheet/remote_album_bottom_sheet.widget.dart';
 import 'package:immich_mobile/presentation/widgets/remote_album/drift_album_option.widget.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline.widget.dart';
+import 'package:immich_mobile/providers/background_sync.provider.dart';
+import 'package:immich_mobile/providers/gallery_permission.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/current_album.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/remote_album.provider.dart';
@@ -39,22 +45,12 @@ class _RemoteAlbumPageState extends ConsumerState<RemoteAlbumPage> {
     _album = widget.album;
   }
 
-  Future<void> addAssets(BuildContext context) async {
-    final notifier = ref.read(remoteAlbumProvider.notifier);
-    final albumAssets = await notifier.getAssets(_album.id);
-    if (!context.mounted) {
-      return;
-    }
-
-    final newAssets = await context.pushRoute<Set<BaseAsset>>(
-      DriftAssetSelectionTimelineRoute(lockedSelectionAssets: albumAssets.toSet()),
-    );
-
+  Future<void> _addSelectedAssets(BuildContext context, Set<BaseAsset>? newAssets) async {
     if (newAssets == null || newAssets.isEmpty) {
       return;
     }
 
-    final added = await notifier.addAssetsToAlbum(_album.id, newAssets);
+    final added = await ref.read(remoteAlbumProvider.notifier).addAssetsToAlbum(_album.id, newAssets);
     if (!context.mounted) {
       return;
     }
@@ -66,6 +62,85 @@ class _RemoteAlbumPageState extends ConsumerState<RemoteAlbumPage> {
         toastType: ToastType.success,
       );
     }
+  }
+
+  Future<void> addAssets(BuildContext context) async {
+    final albumAssets = await ref.read(remoteAlbumProvider.notifier).getAssets(_album.id);
+    if (!context.mounted) {
+      return;
+    }
+
+    final newAssets = await context.pushRoute<Set<BaseAsset>>(
+      DriftAssetSelectionTimelineRoute(lockedSelectionAssets: albumAssets.toSet()),
+    );
+
+    await _addSelectedAssets(context, newAssets);
+  }
+
+  Future<void> uploadFromPhone(BuildContext context) async {
+    final albumAssets = await ref.read(remoteAlbumProvider.notifier).getAssets(_album.id);
+    if (!context.mounted) {
+      return;
+    }
+
+    final locked = albumAssets.toSet();
+    final localAlbum = await _localAlbumForUpload(context);
+    if (!context.mounted) {
+      return;
+    }
+
+    final Set<BaseAsset>? newAssets;
+    if (localAlbum != null) {
+      newAssets = await Navigator.of(context).push<Set<BaseAsset>>(
+        MaterialPageRoute(
+          builder: (_) => DriftAssetSelectionTimelinePage(
+            lockedSelectionAssets: locked,
+            localAlbumId: localAlbum.id,
+          ),
+        ),
+      );
+    } else {
+      // Simulator / no on-device gallery: pick from photos the app already knows about.
+      newAssets = await context.pushRoute<Set<BaseAsset>>(
+        DriftAssetSelectionTimelineRoute(lockedSelectionAssets: locked),
+      );
+    }
+
+    await _addSelectedAssets(context, newAssets);
+  }
+
+  Future<LocalAlbum?> _localAlbumForUpload(BuildContext context) async {
+    final permission = await ref.read(galleryPermissionNotifier.notifier).requestGalleryPermission();
+    if (!permission.hasAccess || !context.mounted) {
+      return null;
+    }
+
+    ref.invalidate(localAlbumProvider);
+    var albums = <LocalAlbum>[];
+    try {
+      albums = await ref.read(localAlbumProvider.future);
+    } catch (_) {
+      albums = [];
+    }
+
+    if (albums.isEmpty) {
+      await ref.read(backgroundSyncProvider).syncLocal(full: true);
+      if (!context.mounted) {
+        return null;
+      }
+      ref.invalidate(localAlbumProvider);
+      try {
+        albums = await ref.read(localAlbumProvider.future);
+      } catch (_) {
+        albums = [];
+      }
+    }
+
+    if (!context.mounted || albums.isEmpty) {
+      return null;
+    }
+
+    return pickLocalAlbum(context, ref);
   }
 
   Future<void> addUsers(BuildContext context) async {
@@ -102,6 +177,22 @@ class _RemoteAlbumPageState extends ConsumerState<RemoteAlbumPage> {
 
   Future<void> toggleAlbumOrder() async {
     await ref.read(remoteAlbumProvider.notifier).toggleAlbumOrder(_album.id);
+
+    ref.invalidate(timelineServiceProvider);
+  }
+
+  Future<void> syncFromExternalLibrary() async {
+    await ref.read(remoteAlbumProvider.notifier).refreshFromExternalLibrary();
+    if (!mounted) {
+      return;
+    }
+
+    final updated = ref.read(remoteAlbumProvider).albums.where((album) => album.id == _album.id).firstOrNull;
+    if (updated != null) {
+      setState(() {
+        _album = updated;
+      });
+    }
 
     ref.invalidate(timelineServiceProvider);
   }
@@ -198,7 +289,17 @@ class _RemoteAlbumPageState extends ConsumerState<RemoteAlbumPage> {
         currentRemoteAlbumScopedProvider.overrideWithValue(_album),
       ],
       child: Timeline(
-        topSliverWidget: PendingUploadsBanner(albumId: _album.id),
+        onRefresh: syncFromExternalLibrary,
+        topSliverWidget: SliverMainAxisGroup(
+          slivers: [
+            PendingUploadsBanner(albumId: _album.id),
+            if (isOwner)
+              EmptyAlbumActions(
+                onSelectPhotos: () => addAssets(context),
+                onUploadFromPhone: () => uploadFromPhone(context),
+              ),
+          ],
+        ),
         appBar: RemoteAlbumSliverAppBar(
           icon: Icons.photo_album_outlined,
           kebabMenu: _AlbumKebabMenu(
@@ -206,11 +307,14 @@ class _RemoteAlbumPageState extends ConsumerState<RemoteAlbumPage> {
             onDeleteAlbum: () => deleteAlbum(context),
             onAddUsers: () => addUsers(context),
             onAddPhotos: () => addAssets(context),
+            onUploadFromPhone: () => uploadFromPhone(context),
             onToggleAlbumOrder: () => toggleAlbumOrder(),
             onEditAlbum: () => showEditTitleAndDescription(context),
             onCreateSharedLink: () => unawaited(context.pushRoute(SharedLinkEditRoute(albumId: _album.id))),
             onShowOptions: () => context.pushRoute(DriftAlbumOptionsRoute(album: _album)),
           ),
+          onAddPhotos: isOwner ? () => addAssets(context) : null,
+          onUploadFromPhone: isOwner ? () => uploadFromPhone(context) : null,
           onEditTitle: isOwner ? () => showEditTitleAndDescription(context) : null,
           onActivity: () => showActivity(context),
         ),
@@ -375,6 +479,7 @@ class _AlbumKebabMenu extends ConsumerWidget {
   final VoidCallback? onDeleteAlbum;
   final VoidCallback? onAddUsers;
   final VoidCallback? onAddPhotos;
+  final VoidCallback? onUploadFromPhone;
   final VoidCallback? onToggleAlbumOrder;
   final VoidCallback? onEditAlbum;
   final VoidCallback? onCreateSharedLink;
@@ -385,6 +490,7 @@ class _AlbumKebabMenu extends ConsumerWidget {
     this.onDeleteAlbum,
     this.onAddUsers,
     this.onAddPhotos,
+    this.onUploadFromPhone,
     this.onToggleAlbumOrder,
     this.onEditAlbum,
     this.onCreateSharedLink,
@@ -434,6 +540,7 @@ class _AlbumKebabMenu extends ConsumerWidget {
           onDeleteAlbum: isOwner ? onDeleteAlbum : null,
           onAddUsers: isOwner ? onAddUsers : null,
           onAddPhotos: isOwner || canAddPhotos ? onAddPhotos : null,
+          onUploadFromPhone: isOwner || canAddPhotos ? onUploadFromPhone : null,
           onToggleAlbumOrder: isOwner ? onToggleAlbumOrder : null,
           onEditAlbum: isOwner ? onEditAlbum : null,
           onCreateSharedLink: isOwner ? onCreateSharedLink : null,

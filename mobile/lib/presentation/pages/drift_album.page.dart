@@ -21,7 +21,7 @@ class _DriftAlbumsPageState extends ConsumerState<DriftAlbumsPage> {
   final ScrollController _scrollController = ScrollController();
 
   Future<void> onRefresh() async {
-    await ref.read(remoteAlbumProvider.notifier).refresh();
+    await ref.read(remoteAlbumProvider.notifier).refreshFromExternalLibrary();
   }
 
   @override

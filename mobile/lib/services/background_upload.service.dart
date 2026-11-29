@@ -10,6 +10,7 @@ import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/domain/models/asset/asset_metadata.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
+import 'package:immich_mobile/domain/services/sync_linked_album.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/infrastructure/repositories/backup.repository.dart';
@@ -36,6 +37,7 @@ final backgroundUploadServiceProvider = Provider((ref) {
     db.localAssetRepository,
     db.backupRepository,
     ref.watch(assetMediaRepositoryProvider),
+    syncLinkedAlbumService: ref.watch(syncLinkedAlbumServiceProvider),
   );
 
   ref.onDispose(service.dispose);
@@ -85,8 +87,9 @@ class BackgroundUploadService {
     this._storageRepository,
     this._localAssetRepository,
     this._backupRepository,
-    this._assetMediaRepository,
-  ) {
+    this._assetMediaRepository, {
+    SyncLinkedAlbumService? syncLinkedAlbumService,
+  }) : _syncLinkedAlbumService = syncLinkedAlbumService {
     _uploadRepository.onUploadStatus = _onUploadCallback;
     _uploadRepository.onTaskProgress = _onTaskProgressCallback;
   }
@@ -96,6 +99,7 @@ class BackgroundUploadService {
   final LocalAssetRepository _localAssetRepository;
   final BackupRepository _backupRepository;
   final AssetMediaRepository _assetMediaRepository;
+  final SyncLinkedAlbumService? _syncLinkedAlbumService;
   final Logger _logger = Logger('BackgroundUploadService');
 
   final StreamController<TaskStatusUpdate> _taskStatusController = StreamController<TaskStatusUpdate>.broadcast();
@@ -141,6 +145,7 @@ class BackgroundUploadService {
   Future<void> uploadBackupCandidates(String userId) async {
     await _storageRepository.clearCache();
     shouldAbortQueuingTasks = false;
+    await _syncLinkedAlbumService?.ensureBackupAlbumsLinked(userId);
 
     final candidates = await _backupRepository.getCandidates(userId);
     if (candidates.isEmpty) {
@@ -190,6 +195,7 @@ class BackgroundUploadService {
     switch (update.status) {
       case TaskStatus.complete:
         unawaited(_handleLivePhoto(update));
+        unawaited(_addCompletedUploadToLinkedAlbums(update));
 
         if (CurrentPlatform.isIOS) {
           try {
@@ -235,6 +241,44 @@ class BackgroundUploadService {
       await enqueueTasks([uploadTask]);
     } catch (error, stackTrace) {
       dPrint(() => "Error handling live photo upload task: $error $stackTrace");
+    }
+  }
+
+  Future<void> _addCompletedUploadToLinkedAlbums(TaskStatusUpdate update) async {
+    final syncService = _syncLinkedAlbumService;
+    if (syncService == null) {
+      return;
+    }
+
+    try {
+      if (update.task.metaData.isNotEmpty) {
+        final metadata = UploadTaskMetadata.fromJson(update.task.metaData);
+        if (metadata.isLivePhotos) {
+          return;
+        }
+      }
+
+      final responseBody = update.responseBody;
+      if (responseBody == null || responseBody.isEmpty) {
+        return;
+      }
+
+      final response = jsonDecode(responseBody);
+      final remoteAssetId = response['id'] as String?;
+      if (remoteAssetId == null || remoteAssetId.isEmpty) {
+        return;
+      }
+
+      final localAssetId = update.task.metaData.isNotEmpty
+          ? UploadTaskMetadata.fromJson(update.task.metaData).localAssetId
+          : update.task.taskId;
+      if (localAssetId.isEmpty) {
+        return;
+      }
+
+      await syncService.addUploadedAssetToLinkedAlbums(localAssetId, remoteAssetId);
+    } catch (error, stackTrace) {
+      _logger.warning('Failed to add background upload to linked album', error, stackTrace);
     }
   }
 
@@ -326,6 +370,11 @@ class BackgroundUploadService {
       originalFileName: originalFileName,
       deviceAssetId: asset.id,
       fields: fields,
+      metadata: UploadTaskMetadata(
+        localAssetId: asset.id,
+        isLivePhotos: false,
+        livePhotoVideoId: livePhotoVideoId,
+      ).toJson(),
       group: kBackupLivePhotoGroup,
       priority: 0, // Highest priority to get upload immediately
       isFavorite: asset.isFavorite,

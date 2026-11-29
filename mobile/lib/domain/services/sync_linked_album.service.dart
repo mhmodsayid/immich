@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/domain/models/album/album.model.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
@@ -38,6 +39,7 @@ class SyncLinkedAlbumService {
   final _log = Logger("SyncLinkedAlbumService");
 
   Future<void> syncLinkedAlbums(String userId, {Completer<void>? cancellation}) async {
+    await ensureBackupAlbumsLinked(userId);
     final selectedAlbums = await _localAlbumRepository.getBackupAlbums();
 
     await Future.wait(
@@ -55,7 +57,11 @@ class SyncLinkedAlbumService {
         }
 
         // get assets that are uploaded but not in the remote album
-        final assetIds = await _remoteAlbumRepository.getLinkedAssetIds(userId, localAlbum.id, linkedRemoteAlbumId);
+        final assetIds = await _remoteAlbumRepository.getLinkedAssetIds(
+          userId,
+          localAlbum.id,
+          remoteAlbumId: linkedRemoteAlbumId,
+        );
         _log.fine("Syncing ${assetIds.length} assets to remote album: ${remoteAlbum.name}");
         if (assetIds.isNotEmpty) {
           final album = await _albumApiRepository.addAssets(
@@ -77,6 +83,34 @@ class SyncLinkedAlbumService {
     } catch (error, stackTrace) {
       _log.severe("Error managing linked albums", error, stackTrace);
     }
+  }
+
+  Future<void> ensureBackupAlbumsLinked(String ownerId) async {
+    final selectedAlbums = await _localAlbumRepository.getBackupAlbums();
+    await manageLinkedAlbums(selectedAlbums, ownerId);
+  }
+
+  /// Places a just-uploaded asset into the Immich album (and library folder)
+  /// that matches the device album it was backed up from.
+  Future<void> addUploadedAssetToLinkedAlbums(String localAssetId, String remoteAssetId) async {
+    final remoteAlbumIds = await _localAlbumRepository.getLinkedRemoteAlbumIdsForAsset(localAssetId);
+    if (remoteAlbumIds.isEmpty) {
+      _log.fine("No linked remote albums for uploaded asset $localAssetId");
+      return;
+    }
+
+    await Future.wait(
+      remoteAlbumIds.map((albumId) async {
+        try {
+          final result = await _albumApiRepository.addAssets(albumId, [remoteAssetId]);
+          if (result.added.isNotEmpty) {
+            await _remoteAlbumRepository.addAssets(albumId, result.added);
+          }
+        } catch (error, stackTrace) {
+          _log.warning("Failed to add asset $remoteAssetId to album $albumId", error, stackTrace);
+        }
+      }),
+    );
   }
 
   /// Processes a single local album to ensure proper linking with remote albums
@@ -106,26 +140,64 @@ class SyncLinkedAlbumService {
     final existingRemoteAlbum = await _remoteAlbumRepository.getByName(localAlbum.name, ownerId);
 
     if (existingRemoteAlbum != null) {
-      return _linkToExistingRemoteAlbum(localAlbum, existingRemoteAlbum);
-    } else {
-      return _createAndLinkNewRemoteAlbum(localAlbum);
+      return _linkToExistingRemoteAlbum(localAlbum, existingRemoteAlbum, ownerId);
     }
+
+    final owner = _storeService.get(StoreKey.currentUser);
+    try {
+      final serverAlbum = await _albumApiRepository.findOwnedByName(localAlbum.name, owner);
+      if (serverAlbum != null) {
+        return _linkToExistingRemoteAlbum(localAlbum, serverAlbum, ownerId);
+      }
+    } catch (error, stackTrace) {
+      _log.warning("Failed to look up remote album ${localAlbum.name}", error, stackTrace);
+    }
+
+    return _createAndLinkNewRemoteAlbum(localAlbum, ownerId);
   }
 
   /// Links a local album to an existing remote album
-  Future<void> _linkToExistingRemoteAlbum(LocalAlbum localAlbum, dynamic existingRemoteAlbum) {
-    return _localAlbumRepository.linkRemoteAlbum(localAlbum.id, existingRemoteAlbum.id);
+  Future<void> _linkToExistingRemoteAlbum(LocalAlbum localAlbum, RemoteAlbum existingRemoteAlbum, String ownerId) async {
+    final existing = await _remoteAlbumRepository.get(existingRemoteAlbum.id);
+    if (existing == null) {
+      await _remoteAlbumRepository.create(existingRemoteAlbum, []);
+    }
+    await _localAlbumRepository.linkRemoteAlbum(localAlbum.id, existingRemoteAlbum.id);
+    await _addUploadedAssets(ownerId, localAlbum.id, existingRemoteAlbum.id);
   }
 
   /// Creates a new remote album and links it to the local album
-  Future<void> _createAndLinkNewRemoteAlbum(LocalAlbum localAlbum) async {
+  Future<void> _createAndLinkNewRemoteAlbum(LocalAlbum localAlbum, String ownerId) async {
     dPrint(() => "Creating new remote album for local album: ${localAlbum.name}");
+    final owner = _storeService.get(StoreKey.currentUser);
+    final uploadedIds = await _remoteAlbumRepository.getLinkedAssetIds(ownerId, localAlbum.id);
     final newRemoteAlbum = await _albumApiRepository.createDriftAlbum(
       localAlbum.name,
-      _storeService.get(StoreKey.currentUser),
-      assetIds: [],
+      owner,
+      assetIds: uploadedIds,
     );
-    await _remoteAlbumRepository.create(newRemoteAlbum, []);
-    return _localAlbumRepository.linkRemoteAlbum(localAlbum.id, newRemoteAlbum.id);
+    final existing = await _remoteAlbumRepository.get(newRemoteAlbum.id);
+    if (existing == null) {
+      await _remoteAlbumRepository.create(newRemoteAlbum, uploadedIds);
+    } else if (uploadedIds.isNotEmpty) {
+      await _remoteAlbumRepository.addAssets(newRemoteAlbum.id, uploadedIds);
+    }
+    await _localAlbumRepository.linkRemoteAlbum(localAlbum.id, newRemoteAlbum.id);
+  }
+
+  Future<void> _addUploadedAssets(String userId, String localAlbumId, String remoteAlbumId) async {
+    final assetIds = await _remoteAlbumRepository.getLinkedAssetIds(
+      userId,
+      localAlbumId,
+      remoteAlbumId: remoteAlbumId,
+    );
+    if (assetIds.isEmpty) {
+      return;
+    }
+
+    final album = await _albumApiRepository.addAssets(remoteAlbumId, assetIds);
+    if (album.added.isNotEmpty) {
+      await _remoteAlbumRepository.addAssets(remoteAlbumId, album.added);
+    }
   }
 }

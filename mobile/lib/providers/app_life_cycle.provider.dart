@@ -4,7 +4,6 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/log.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/providers/auth.provider.dart';
 import 'package:immich_mobile/providers/background_sync.provider.dart';
 import 'package:immich_mobile/providers/backup/drift_backup.provider.dart';
@@ -118,33 +117,25 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
     // clears the task refs synchronously, so the syncs below see a clean slate.
     unawaited(backgroundManager.cancelResumeSyncs());
 
-    final isAlbumLinkedSyncEnable = _ref.read(appConfigProvider).backup.syncAlbums;
-
     try {
       bool syncSuccess = false;
       await Future.wait([
-        _safeRun(() => backgroundManager.syncLocal(full: CurrentPlatform.isAndroid), "syncLocal"),
+        _safeRun(() => backgroundManager.syncLocal(full: true), "syncLocal"),
         _safeRun(() async {
           syncSuccess = await backgroundManager.syncRemote();
         }, "syncRemote"),
       ]);
       _ref.invalidate(driftMemoryFutureProvider);
+      // Hash must finish before backup so a photo just added to a device album
+      // is a candidate. Starting backup in parallel skipped those files until relink.
+      await _safeRun(backgroundManager.hashAssets, "hashAssets");
       if (syncSuccess) {
-        await Future.wait([
-          _safeRun(backgroundManager.hashAssets, "hashAssets").then((_) {
-            unawaited(_resumeBackup());
-          }),
-          _resumeBackup(),
-          // TODO: Bring back when the soft freeze issue is addressed
-          // _safeRun(backgroundManager.syncCloudIds(), "syncCloudIds"),
-        ]);
-      } else {
-        await _safeRun(backgroundManager.hashAssets, "hashAssets");
+        unawaited(_resumeBackup());
+        // TODO: Bring back when the soft freeze issue is addressed
+        // unawaited(_safeRun(backgroundManager.syncCloudIds, "syncCloudIds"));
       }
 
-      if (isAlbumLinkedSyncEnable) {
-        await _safeRun(backgroundManager.syncLinkedAlbum, "syncLinkedAlbum");
-      }
+      await _safeRun(backgroundManager.syncLinkedAlbum, "syncLinkedAlbum");
     } catch (e, stackTrace) {
       _log.severe("Error during background sync", e, stackTrace);
     }

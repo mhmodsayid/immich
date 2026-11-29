@@ -27,12 +27,16 @@ class RemoteAlbumSliverAppBar extends ConsumerStatefulWidget {
     required this.kebabMenu,
     this.onEditTitle,
     this.onActivity,
+    this.onAddPhotos,
+    this.onUploadFromPhone,
   });
 
   final IconData icon;
   final Widget kebabMenu;
   final void Function()? onEditTitle;
   final void Function()? onActivity;
+  final VoidCallback? onAddPhotos;
+  final VoidCallback? onUploadFromPhone;
 
   @override
   ConsumerState<RemoteAlbumSliverAppBar> createState() => _MesmerizingSliverAppBarState();
@@ -89,6 +93,18 @@ class _MesmerizingSliverAppBarState extends ConsumerState<RemoteAlbumSliverAppBa
               onPressed: () => context.maybePop(),
             ),
       actions: [
+        if (widget.onAddPhotos != null)
+          IconButton(
+            tooltip: context.t.add_photos,
+            onPressed: widget.onAddPhotos,
+            icon: Icon(Icons.add_photo_alternate_outlined, color: actionIconColor, shadows: actionIconShadows),
+          ),
+        if (widget.onUploadFromPhone != null)
+          IconButton(
+            tooltip: context.t.upload,
+            onPressed: widget.onUploadFromPhone,
+            icon: Icon(Icons.upload_rounded, color: actionIconColor, shadows: actionIconShadows),
+          ),
         IconButton(
           onPressed: () => context.pushRoute(DriftSlideshowRoute(timeline: ref.read(timelineServiceProvider))),
           icon: Icon(Icons.slideshow_outlined, color: actionIconColor, shadows: actionIconShadows),

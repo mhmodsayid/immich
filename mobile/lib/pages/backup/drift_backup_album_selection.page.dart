@@ -4,19 +4,15 @@ import 'package:auto_route/auto_route.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
-import 'package:immich_mobile/domain/services/sync_linked_album.service.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
-import 'package:immich_mobile/providers/background_sync.provider.dart';
 import 'package:immich_mobile/providers/backup/backup_album.provider.dart';
 import 'package:immich_mobile/providers/backup/drift_backup.provider.dart';
-import 'package:immich_mobile/providers/infrastructure/platform.provider.dart';
-import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
+import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
 import 'package:immich_mobile/widgets/backup/drift_album_info_list_tile.dart';
 import 'package:immich_mobile/widgets/common/search_field.dart';
-import 'package:logging/logging.dart';
 
 final backupAlbumCountProvider = FutureProvider.autoDispose<int>((ref) async {
   await ref.read(backupAlbumProvider.notifier).getAll();
@@ -34,8 +30,6 @@ class DriftBackupAlbumSelectionPage extends ConsumerStatefulWidget {
 class _DriftBackupAlbumSelectionPageState extends ConsumerState<DriftBackupAlbumSelectionPage> {
   String _searchQuery = '';
   bool _isSearchMode = false;
-  int _initialTotalAssetCount = 0;
-  late ValueNotifier<bool> _enableSyncUploadAlbum;
   late TextEditingController _searchController;
   late FocusNode _searchFocusNode;
   Future? _handleLinkedAlbumFuture;
@@ -43,13 +37,8 @@ class _DriftBackupAlbumSelectionPageState extends ConsumerState<DriftBackupAlbum
   @override
   void initState() {
     super.initState();
-    _enableSyncUploadAlbum = ValueNotifier<bool>(false);
     _searchController = TextEditingController();
     _searchFocusNode = FocusNode();
-
-    _enableSyncUploadAlbum.value = ref.read(appConfigProvider).backup.syncAlbums;
-
-    _initialTotalAssetCount = ref.read(driftBackupProvider.select((p) => p.totalCount));
   }
 
   Future<void> _handlePagePopped() async {
@@ -58,23 +47,25 @@ class _DriftBackupAlbumSelectionPageState extends ConsumerState<DriftBackupAlbum
       return;
     }
 
-    final enableSyncUploadAlbum = ref.read(appConfigProvider).backup.syncAlbums;
     final selectedAlbums = ref
         .read(backupAlbumProvider)
         .where((a) => a.backupSelection == BackupSelection.selected)
         .toList();
 
-    if (enableSyncUploadAlbum && selectedAlbums.isNotEmpty) {
+    if (selectedAlbums.isNotEmpty) {
       setState(() {
-        _handleLinkedAlbumFuture = ref.read(syncLinkedAlbumServiceProvider).manageLinkedAlbums(selectedAlbums, user.id);
+        _handleLinkedAlbumFuture = _syncSelectedAlbums();
       });
       await _handleLinkedAlbumFuture;
     }
   }
 
+  Future<void> _syncSelectedAlbums() async {
+    await ref.read(remoteAlbumProvider.notifier).refreshFromExternalLibrary();
+  }
+
   @override
   void dispose() {
-    _enableSyncUploadAlbum.dispose();
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
@@ -116,26 +107,8 @@ class _DriftBackupAlbumSelectionPageState extends ConsumerState<DriftBackupAlbum
             return;
           }
 
-          final currentTotalAssetCount = ref.read(driftBackupProvider.select((p) => p.totalCount));
-          final totalChanged = currentTotalAssetCount != _initialTotalAssetCount;
-          final backupNotifier = ref.read(driftBackupProvider.notifier);
-          final backgroundSync = ref.read(backgroundSyncProvider);
-          final nativeSync = ref.read(nativeSyncApiProvider);
-          if (totalChanged) {
-            // Waits for hashing to be cancelled before starting a new one
-            unawaited(nativeSync.cancelHashing().whenComplete(() => backgroundSync.hashAssets()));
-            if (isBackupEnabled) {
-              backupNotifier.stopForegroundBackup(reason: "backup albums updated");
-              unawaited(
-                backgroundSync.syncRemote().then((success) {
-                  if (success) {
-                    return backupNotifier.startForegroundBackup(user.id);
-                  } else {
-                    Logger('DriftBackupAlbumSelectionPage').warning('Background sync failed, not starting backup');
-                  }
-                }),
-              );
-            }
+          if (isBackupEnabled) {
+            unawaited(ref.read(driftBackupProvider.notifier).startForegroundBackupIfNeeded(user.id));
           }
 
           if (!context.mounted) {

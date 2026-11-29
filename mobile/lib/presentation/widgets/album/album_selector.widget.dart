@@ -84,7 +84,7 @@ class _AlbumSelectorState extends ConsumerState<AlbumSelector> {
   }
 
   Future<void> onRefresh() async {
-    await ref.read(remoteAlbumProvider.notifier).refresh();
+    await ref.read(remoteAlbumProvider.notifier).refreshFromExternalLibrary();
   }
 
   void toggleViewMode() {

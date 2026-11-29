@@ -47,6 +47,7 @@ class Timeline extends ConsumerWidget {
     this.readOnly = false,
     this.persistentBottomBar = false,
     this.loadingWidget,
+    this.onRefresh,
   });
 
   final Widget? topSliverWidget;
@@ -62,6 +63,7 @@ class Timeline extends ConsumerWidget {
   final bool readOnly;
   final bool persistentBottomBar;
   final Widget? loadingWidget;
+  final Future<void> Function()? onRefresh;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -95,6 +97,7 @@ class Timeline extends ConsumerWidget {
             snapToMonth: snapToMonth,
             maxWidth: constraints.maxWidth,
             loadingWidget: loadingWidget,
+            onRefresh: onRefresh,
           ),
         );
       },
@@ -125,6 +128,7 @@ class _SliverTimeline extends ConsumerStatefulWidget {
     this.snapToMonth = true,
     this.maxWidth,
     this.loadingWidget,
+    this.onRefresh,
   });
 
   final Widget? topSliverWidget;
@@ -137,6 +141,7 @@ class _SliverTimeline extends ConsumerStatefulWidget {
   final bool snapToMonth;
   final double? maxWidth;
   final Widget? loadingWidget;
+  final Future<void> Function()? onRefresh;
 
   @override
   ConsumerState createState() => _SliverTimelineState();
@@ -445,7 +450,9 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
 
                 final grid = CustomScrollView(
                   primary: true,
-                  physics: _scrollPhysics,
+                  physics: widget.onRefresh != null
+                      ? AlwaysScrollableScrollPhysics(parent: _scrollPhysics)
+                      : _scrollPhysics,
                   scrollCacheExtent: .pixels(maxHeight * 2),
                   slivers: [
                     if (isSelectionMode) const SelectionSliverAppBar() else if (widget.appBar != null) widget.appBar!,
@@ -487,6 +494,10 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
                   timeline = grid;
                 }
 
+                final refreshable = widget.onRefresh != null
+                    ? RefreshIndicator(onRefresh: widget.onRefresh!, edgeOffset: 80, child: timeline)
+                    : timeline;
+
                 return RawGestureDetector(
                   gestures: {
                     CustomScaleGestureRecognizer: GestureRecognizerFactoryWithHandlers<CustomScaleGestureRecognizer>(
@@ -526,7 +537,7 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
                     child: Stack(
                       clipBehavior: Clip.none,
                       children: [
-                        timeline,
+                        refreshable,
                         if (isBottomWidgetVisible)
                           Positioned(
                             top: MediaQuery.paddingOf(context).top,

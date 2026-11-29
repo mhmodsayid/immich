@@ -59,6 +59,28 @@ class LocalAlbumRepository extends DatabaseAccessor<Drift> with $LocalAlbumRepos
     return query.map((row) => row.toDto()).get();
   }
 
+  /// Remote albums linked to selected backup albums that contain this local asset.
+  Future<List<String>> getLinkedRemoteAlbumIdsForAsset(String localAssetId) async {
+    final linkedId = _db.localAlbumEntity.linkedRemoteAlbumId;
+    final query = _db.localAlbumEntity.selectOnly()
+      ..addColumns([linkedId])
+      ..join([
+        innerJoin(
+          _db.localAlbumAssetEntity,
+          _db.localAlbumAssetEntity.albumId.equalsExp(_db.localAlbumEntity.id),
+          useColumns: false,
+        ),
+      ])
+      ..where(
+        _db.localAlbumAssetEntity.assetId.equals(localAssetId) &
+            _db.localAlbumEntity.backupSelection.equalsValue(BackupSelection.selected) &
+            linkedId.isNotNull(),
+      );
+
+    final ids = await query.map((row) => row.read(linkedId)!).get();
+    return ids.toSet().toList();
+  }
+
   Future<void> deleteAlbum(String albumId) => transaction(() async {
     // Remove all assets that are only in this particular album
     // We cannot remove all assets in the album because they might be in other albums in iOS

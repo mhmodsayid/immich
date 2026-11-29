@@ -15,6 +15,14 @@ class DriftAlbumApiRepository extends ApiRepository {
 
   DriftAlbumApiRepository(this._api);
 
+  Future<RemoteAlbum?> findOwnedByName(String name, UserDto owner) async {
+    final albums = await _api.getAllAlbums(name: name, isOwned: true);
+    if (albums == null || albums.isEmpty) {
+      return null;
+    }
+    return albums.first.toRemoteAlbum(owner);
+  }
+
   Future<RemoteAlbum> createDriftAlbum(
     String name,
     UserDto owner, {

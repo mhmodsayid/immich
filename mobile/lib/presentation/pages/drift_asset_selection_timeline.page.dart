@@ -9,7 +9,9 @@ import 'package:immich_mobile/providers/timeline/multiselect.provider.dart';
 @RoutePage()
 class DriftAssetSelectionTimelinePage extends StatelessWidget {
   final Set<BaseAsset> lockedSelectionAssets;
-  const DriftAssetSelectionTimelinePage({super.key, this.lockedSelectionAssets = const {}});
+  final String? localAlbumId;
+
+  const DriftAssetSelectionTimelinePage({super.key, this.lockedSelectionAssets = const {}, this.localAlbumId});
 
   @override
   Widget build(BuildContext context) {
@@ -21,8 +23,10 @@ class DriftAssetSelectionTimelinePage extends StatelessWidget {
           ),
         ),
         timelineServiceProvider.overrideWith((ref) {
-          final timelineUsers = ref.watch(timelineUsersProvider).valueOrNull ?? [];
-          final timelineService = ref.watch(timelineFactoryProvider).main(timelineUsers);
+          final factory = ref.watch(timelineFactoryProvider);
+          final timelineService = localAlbumId != null
+              ? factory.localAlbum(albumId: localAlbumId!)
+              : factory.main(ref.watch(timelineUsersProvider).valueOrNull ?? []);
           ref.onDispose(timelineService.dispose);
           return timelineService;
         }),

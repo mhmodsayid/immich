@@ -7,6 +7,7 @@ class DriftRemoteAlbumOption extends StatelessWidget {
   const DriftRemoteAlbumOption({
     super.key,
     this.onAddPhotos,
+    this.onUploadFromPhone,
     this.onAddUsers,
     this.onDeleteAlbum,
     this.onLeaveAlbum,
@@ -19,6 +20,7 @@ class DriftRemoteAlbumOption extends StatelessWidget {
   });
 
   final VoidCallback? onAddPhotos;
+  final VoidCallback? onUploadFromPhone;
   final VoidCallback? onAddUsers;
   final VoidCallback? onDeleteAlbum;
   final VoidCallback? onLeaveAlbum;
@@ -46,6 +48,17 @@ class DriftRemoteAlbumOption extends StatelessWidget {
           label: context.t.add_photos,
           iconData: Icons.add_a_photo,
           onPressed: onAddPhotos,
+          menuItem: true,
+        ),
+      );
+    }
+
+    if (onUploadFromPhone != null) {
+      menuChildren.add(
+        BaseActionButton(
+          label: context.t.upload,
+          iconData: Icons.upload_rounded,
+          onPressed: onUploadFromPhone,
           menuItem: true,
         ),
       );
