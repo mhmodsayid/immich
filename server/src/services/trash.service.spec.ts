@@ -2,6 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import { JobName, JobStatus } from 'src/enum.js';
 import { Resource } from 'src/resource-paths.js';
 import { TrashService } from 'src/services/trash.service.js';
+import { AssetFactory } from 'test/factories/asset.factory.js';
 import { AuthFactory } from 'test/factories/auth.factory.js';
 import { authStub } from 'test/fixtures/auth.stub.js';
 import { newUuids } from 'test/small.factory.js';
@@ -16,7 +17,6 @@ const visibilityPaths = [
   Resource.search(),
   Resource.view(),
 ];
-
 async function* makeAssetIdStream(count: number): AsyncIterableIterator<{ id: string }> {
   for (let i = 0; i < count; i++) {
     await Promise.resolve();
@@ -65,6 +65,7 @@ describe(TrashService.name, () => {
 
     it('should restore a batch of assets', async () => {
       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set(['asset1', 'asset2']));
+      mocks.asset.getByIds.mockResolvedValue([]);
       mocks.trash.restoreAll.mockResolvedValue(0);
 
       await sut.restoreAssets(authStub.user1, { ids: ['asset1', 'asset2'] });
@@ -73,11 +74,39 @@ describe(TrashService.name, () => {
       expect(mocks.job.queue.mock.calls).toEqual([]);
       expect(mocks.resource.send).not.toHaveBeenCalled();
     });
+
+    it('recreates a missing album folder when restoring a library asset', async () => {
+      const asset = AssetFactory.from({
+        libraryId: 'library-id',
+        originalPath: '/photos/phone Album/IMG.jpg',
+        originalFileName: 'IMG.jpg',
+      }).build();
+
+      mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([asset.id]));
+      mocks.asset.getByIds.mockResolvedValue([asset]);
+      mocks.library.get.mockResolvedValue({ id: 'library-id', importPaths: ['/photos'] });
+      mocks.library.getFolderAlbumByPath.mockResolvedValue({
+        albumId: 'album-id',
+        libraryId: 'library-id',
+        folderPath: '/photos/phone Album',
+      });
+      mocks.storage.checkFileExists.mockImplementation(async (filePath: string) => {
+        return !String(filePath).includes('phone Album') && !String(filePath).includes('.immich-trash');
+      });
+      mocks.storage.rename.mockResolvedValue(undefined);
+      mocks.trash.restoreAll.mockResolvedValue(1);
+
+      await sut.restoreAssets(authStub.user1, { ids: [asset.id] });
+
+      expect(mocks.storage.mkdirSync).toHaveBeenCalledWith('/photos/phone Album');
+      expect(mocks.album.addAssetIds).toHaveBeenCalledWith('album-id', [asset.id]);
+    });
   });
 
   describe('restore', () => {
     it('should handle an empty trash', async () => {
       mocks.trash.getDeletedIds.mockResolvedValue(makeAssetIdStream(0));
+      mocks.trash.getTrashedIds.mockResolvedValue([]);
       mocks.trash.restore.mockResolvedValue(0);
       await expect(sut.restore(authStub.user1)).resolves.toEqual({ count: 0 });
       expect(mocks.trash.restore).toHaveBeenCalledWith('user-id');
@@ -95,6 +124,7 @@ describe(TrashService.name, () => {
 
     it('should restore', async () => {
       mocks.trash.getDeletedIds.mockResolvedValue(makeAssetIdStream(1));
+      mocks.trash.getTrashedIds.mockResolvedValue([{ id: 'asset-1' }]);
       mocks.trash.restore.mockResolvedValue(1);
       await expect(sut.restore(authStub.user1)).resolves.toEqual({ count: 1 });
       expect(mocks.trash.restore).toHaveBeenCalledWith('user-id');

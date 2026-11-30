@@ -23652,6 +23652,7 @@
           "LibrarySyncFilesQueueAll",
           "LibrarySyncFiles",
           "LibraryScanQueueAll",
+          "LibrarySyncFolderAlbums",
           "HlsSessionCleanup",
           "MemoryCleanup",
           "MemoryGenerate",

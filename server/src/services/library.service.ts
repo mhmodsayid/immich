@@ -16,6 +16,7 @@ import {
   mapLibrary,
 } from 'src/dtos/library.dto.js';
 import {
+  AlbumUserRole,
   AssetStatus,
   AssetType,
   ChecksumAlgorithm,
@@ -34,6 +35,12 @@ import { Resource } from 'src/resource-paths.js';
 import { AssetTable } from 'src/schema/tables/asset.table.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { JobOf } from 'src/types.js';
+import {
+  albumDisplayName,
+  getLeafFolder,
+  normalizeLibraryPath,
+  withLibraryTrashExclusion,
+} from 'src/utils/library-folder-album.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 import { batched, findOrFail, handlePromiseError } from 'src/utils/misc.js';
 import { compareUtf8, requireAscending } from 'src/utils/ordered.js';
@@ -131,7 +138,6 @@ export async function* diffLibrary(
     await Promise.all([disk.return?.(), database.return?.()]);
   }
 }
-
 @Injectable()
 export class LibraryService extends BaseService {
   private watchLibraries = false;
@@ -200,7 +206,7 @@ export class LibraryService extends BaseService {
 
     const matcher = this.storageRepository.createMatcher({
       pathsToCrawl: library.importPaths,
-      exclusionPatterns: library.exclusionPatterns,
+      exclusionPatterns: withLibraryTrashExclusion(library.exclusionPatterns),
       includeHidden: false,
       extensions: mimeTypes.getSupportedFileExtensions(),
     });
@@ -233,7 +239,7 @@ export class LibraryService extends BaseService {
       {
         usePolling: false,
         ignoreInitial: true,
-        ignored: library.exclusionPatterns,
+        ignored: withLibraryTrashExclusion(library.exclusionPatterns),
         awaitWriteFinish: {
           stabilityThreshold: 5000,
           pollInterval: 1000,
@@ -345,6 +351,7 @@ export class LibraryService extends BaseService {
         '**/#snapshot/**',
         '**/.stversions/**',
         '**/.stfolder/**',
+        '**/.immich-trash/**',
       ],
     });
 
@@ -389,6 +396,8 @@ export class LibraryService extends BaseService {
     );
 
     await this.queuePostSyncJobs(assetIds);
+
+    await this.jobRepository.queue({ name: JobName.LibrarySyncFolderAlbums, data: { id: job.libraryId } });
 
     return JobStatus.Success;
   }
@@ -603,7 +612,7 @@ export class LibraryService extends BaseService {
     const files = this.storageRepository.walkOrdered({
       pathsToCrawl: validImportPaths,
       includeHidden: false,
-      exclusionPatterns: library.exclusionPatterns,
+      exclusionPatterns: withLibraryTrashExclusion(library.exclusionPatterns),
     });
     const assets = this.assetRepository.streamLibraryScan(library.id);
 
@@ -647,23 +656,121 @@ export class LibraryService extends BaseService {
 
     await this.libraryRepository.update(job.id, { refreshedAt: new Date() });
 
+    await this.jobRepository.queue({ name: JobName.LibrarySyncFolderAlbums, data: { id: job.id } });
+
     return JobStatus.Success;
   }
 
   @OnJob({ name: JobName.LibraryRemoveAsset, queue: QueueName.Library })
   async handleAssetRemoval(job: JobOf<JobName.LibraryRemoveAsset>): Promise<JobStatus> {
-    // This is only for handling file unlink events via the file watcher
-    this.logger.verbose(`Deleting asset(s) ${job.paths} from library ${job.libraryId}`);
+    // File unlink from the watcher: keep the asset in Immich trash instead of dropping it.
+    this.logger.verbose(`Trashing asset(s) ${job.paths} from library ${job.libraryId}`);
     for (const assetPath of job.paths) {
       const asset = await this.assetRepository.getByLibraryIdAndOriginalPath(job.libraryId, assetPath);
-      if (asset) {
-        await this.assetRepository.remove(asset);
+      if (!asset || asset.status === AssetStatus.Trashed || asset.status === AssetStatus.Deleted) {
+        continue;
       }
+
+      await this.assetRepository.update({
+        id: asset.id,
+        status: AssetStatus.Trashed,
+        deletedAt: new Date(),
+        isOffline: true,
+      });
     }
 
     return JobStatus.Success;
   }
 
+  @OnJob({ name: JobName.LibrarySyncFolderAlbums, queue: QueueName.Library })
+  async handleSyncFolderAlbums(job: JobOf<JobName.LibrarySyncFolderAlbums>): Promise<JobStatus> {
+    const library = await this.libraryRepository.get(job.id);
+    if (!library) {
+      return JobStatus.Skipped;
+    }
+
+    const assets = (await this.assetRepository.getOnlineExternalAssets(library.id)) ?? [];
+    const folderToAssetIds = new Map<string, string[]>();
+    for (const asset of assets) {
+      const folder = getLeafFolder(asset.originalPath, library.importPaths);
+      if (!folder) {
+        continue;
+      }
+      if (!(await this.storageRepository.checkFileExists(asset.originalPath))) {
+        continue;
+      }
+      const normalized = normalizeLibraryPath(folder);
+      const ids = folderToAssetIds.get(normalized) ?? [];
+      ids.push(asset.id);
+      folderToAssetIds.set(normalized, ids);
+    }
+
+    for (const importPath of library.importPaths) {
+      await this.addOnDiskLeafFolders(importPath, importPath, folderToAssetIds);
+    }
+
+    const existingMappings = (await this.libraryRepository.getFolderAlbumsByLibraryId(library.id)) ?? [];
+    const mappingByPath = new Map(existingMappings.map((mapping) => [normalizeLibraryPath(mapping.folderPath), mapping]));
+    const ownedAlbums = (await this.albumRepository.getAll(library.ownerId, { isOwned: true })) ?? [];
+    const usedNames = new Set(ownedAlbums.map((album) => album.albumName));
+
+    for (const [folderPath, assetIds] of folderToAssetIds) {
+      let mapping = mappingByPath.get(folderPath);
+      if (!mapping) {
+        const name = albumDisplayName(folderPath, library.importPaths, usedNames);
+        usedNames.add(name);
+        const album = await this.albumRepository.create(
+          { albumName: name, albumThumbnailAssetId: assetIds[0] ?? null },
+          [],
+          [{ userId: library.ownerId, role: AlbumUserRole.Owner }],
+          library.ownerId,
+        );
+        mapping = await this.libraryRepository.createFolderAlbum({
+          albumId: album.id,
+          libraryId: library.id,
+          folderPath,
+        });
+        mappingByPath.set(folderPath, mapping);
+      }
+
+      await this.albumRepository.addAssetIds(mapping.albumId, assetIds);
+    }
+
+    for (const mapping of existingMappings) {
+      const expectedIds = new Set(folderToAssetIds.get(normalizeLibraryPath(mapping.folderPath)) ?? []);
+      const current = (await this.albumRepository.getMemberAssets(mapping.albumId)) ?? [];
+      const staleIds = current
+        .filter((asset) => !expectedIds.has(asset.id) && asset.status !== AssetStatus.Trashed)
+        .map((asset) => asset.id);
+      if (staleIds.length > 0) {
+        await this.albumRepository.removeAssetIds(mapping.albumId, staleIds);
+      }
+    }
+
+    this.logger.log(`Synced ${folderToAssetIds.size} folder album(s) for library ${library.id}`);
+    return JobStatus.Success;
+  }
+
+  private async addOnDiskLeafFolders(
+    directory: string,
+    importPath: string,
+    folderToAssetIds: Map<string, string[]>,
+  ): Promise<void> {
+    const entries = (await this.storageRepository.readdirWithTypes(directory)) ?? [];
+    const childDirs = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'));
+    const isImportRoot = normalizeLibraryPath(directory) === normalizeLibraryPath(importPath);
+    if (childDirs.length === 0 && !isImportRoot) {
+      const normalized = normalizeLibraryPath(directory);
+      if (!folderToAssetIds.has(normalized)) {
+        folderToAssetIds.set(normalized, []);
+      }
+      return;
+    }
+
+    for (const child of childDirs) {
+      await this.addOnDiskLeafFolders(path.join(directory, child.name), importPath, folderToAssetIds);
+    }
+  }
   private findOrFail(id: string) {
     return findOrFail(() => this.libraryRepository.get(id), 'Library');
   }
