@@ -80,13 +80,52 @@ The button stays disabled while `isSyncing` is true, so a second click does noth
 
 Merge `370352a15` is the update onto current `main`. Immich had moved album loading onto the query client. This merge keeps the same Sync behavior and wires it to `scanAllLibrariesMutation`, `getQueuesQuery`, and `invalidateAlbums` instead of the older SDK helpers.
 
+### Sync library folders with albums
+
+New feature. Commit `184063fe6`, import fix `96c31286a`, brought onto `main` by merge `0d9c215cc` (pull request 7).
+
+An album can be tied to one folder in the owner's external library. The link is one row in `library_folder_album` (`albumId`, `libraryId`, `folderPath`). The owner's first external library is the default. When that user has more than one library, the server logs a warning and still uses the first. The import path has to be mounted writable. A read-only mount fails with `External library is not writable. Mount the import path without :ro.`
+
+Creating an album:
+
+1. `AlbumService.create` inserts the album, then `createExternalAlbumFolder`.
+2. The folder is `<first import path>/<album name>`. The name goes through `sanitize-filename`. An empty name becomes `Untitled Album`.
+3. The server checks that the parent directory is writable, creates the folder, and inserts the `library_folder_album` row. When that path is already mapped to another album, the folder is named `<name>-2`, then `<name>-3`, and so on.
+4. Photos already stored under that folder are added to the album.
+5. A `LibrarySyncFilesQueueAll` job is queued for that library.
+6. Photos sent with the create request are moved into the folder when they are relocatable, as described below.
+7. If creating the folder fails, the new album row is deleted.
+
+Adding a photo to a mapped album:
+
+1. `addAssets` and `addAssetsToAlbums` load the mapping for that album.
+2. `relocateAssetsToMappedAlbum` moves each relocatable file into the album folder with `rename`. A cross-device move copies the file and then deletes the source. An XMP sidecar moves with the photo. When the file name is already in the folder, the new file is `name-1.ext`, then `name-2.ext`, and so on.
+3. The asset row is updated: `originalPath` is the new path, `libraryId` is that library, and `isExternal` is true.
+4. An album with no `library_folder_album` row leaves the file where it is. Albums created before this feature have no row until a library scan maps their folder.
+
+A file is relocatable when it is in the upload staging folder (`/data/upload`), in `<import path>/Uploads`, or directly in the import root. A file that already lives in a different library folder stays in that folder and is left out of the album.
+
+A new upload, when the owner has an external library:
+
+1. `persistUploadInDefaultLibrary` moves the file from upload staging into `<first import path>/Uploads`.
+2. The asset is stored as an external library asset. Adding it to a mapped album later moves it from `Uploads` into that album's folder.
+
+A library scan fills the albums:
+
+1. After a library scan, the server queues `LibrarySyncFolderAlbums`.
+2. Each folder strictly inside an import path is matched to the photos whose parent directory is that folder. Files that sit directly in the import root are skipped. Directories whose names start with `.` are skipped, and `.immich-trash` is excluded.
+3. A folder with no mapping gets a new album owned by the library owner. The album name is the folder name. When that name is already used, the name is the path relative to the import root.
+4. Photos in the folder are added to that album. Photos that are no longer in the folder are removed from the album. Trashed photos stay on the album.
+
+Renaming a mapped album renames the folder on disk and rewrites `originalPath` for the files under it. Deleting a mapped album marks those assets deleted, queues `AssetDelete` with `deleteOnDisk`, and removes the folder. Trashing a library photo moves the file to `<import path>/.immich-trash/<asset id><extension>`. Restoring it moves the file back into the mapped folder.
+
 ### Album delete warning
 
-Part of the same feature. The existing delete dialog uses `album_delete_confirmation_description` in `i18n/en.json`. That text now says that if the album is mapped to a folder in the external library, that folder and its files are permanently removed from disk. The sentence about shared albums is still there. No dialog component was changed.
+This text matches the folder sync above. The existing delete dialog uses `album_delete_confirmation_description` in `i18n/en.json`. That text now says that if the album is mapped to a folder in the external library, that folder and its files are permanently removed from disk. The sentence about shared albums is still there. No dialog component was changed.
 
 ### Writable library mount
 
-Part of the same feature. `admin.library_writable_mount_description` was added to `i18n/en.json`. The library admin page (`web/src/routes/admin/library-management/[id]/+layout.svelte`) shows it as muted text above the folder list. It says the library used as default storage needs a writable Docker mount, or creating albums and uploading photos will fail.
+This text matches the folder sync above. `admin.library_writable_mount_description` was added to `i18n/en.json`. The library admin page (`web/src/routes/admin/library-management/[id]/+layout.svelte`) shows it as muted text above the folder list. It says the library used as default storage needs a writable Docker mount, or creating albums and uploading photos will fail.
 
 ### Dev proxy keeps the browser host
 
